@@ -2,6 +2,7 @@ use crate::config::AppConfig;
 use crate::duplicates::{find_duplicates_streaming, DupEvent, DuplicateGroup, DuplicateScanOptions};
 use crate::search::{run_search_streaming, MatchKind, SearchEvent, SearchHit, SearchMode, SearchOptions};
 use eframe::egui;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -13,6 +14,8 @@ enum Tab {
     Search,
     Duplicates,
     Settings,
+    Manual,
+    About,
 }
 
 pub struct AgyDeskApp {
@@ -31,6 +34,13 @@ pub struct AgyDeskApp {
     hits: Vec<SearchHit>,
     search_page: usize,
     search_status: String,
+    selected_hits: HashSet<PathBuf>,
+    mass_ext: String,
+    mass_find: String,
+    mass_replace: String,
+    mass_dest_folder: String,
+    mass_dest_rx: Option<Receiver<String>>,
+    confirm_mass_trash: bool,
 
     // Duplicates state
     scanning_dups: bool,
@@ -41,6 +51,7 @@ pub struct AgyDeskApp {
     dup_status: String,
     bulk_delete_folder: String,
     dup_require_same_name: bool,
+    confirm_dup_trash_all: bool,
 
     // Folder picker
     folder_rx: Option<Receiver<String>>,
@@ -69,6 +80,13 @@ impl AgyDeskApp {
             hits: Vec::new(),
             search_page: 0,
             search_status: "Ready. Type a query and press Enter.".into(),
+            selected_hits: HashSet::new(),
+            mass_ext: String::new(),
+            mass_find: String::new(),
+            mass_replace: String::new(),
+            mass_dest_folder: String::new(),
+            mass_dest_rx: None,
+            confirm_mass_trash: false,
             scanning_dups: false,
             dup_cancel: Arc::new(AtomicBool::new(false)),
             dup_rx: None,
@@ -76,7 +94,8 @@ impl AgyDeskApp {
             dup_page: 0,
             dup_status: "Click 'Scan Duplicates' to find identical files.".into(),
             bulk_delete_folder: String::new(),
-            dup_require_same_name: true,
+            dup_require_same_name: false,
+            confirm_dup_trash_all: false,
             folder_rx: None,
             exclude_dirs_text,
             status_toast: String::new(),
@@ -86,6 +105,10 @@ impl AgyDeskApp {
     fn trigger_search(&mut self, ctx: &egui::Context) {
         if self.query.trim().is_empty() {
             self.hits.clear();
+        self.selected_hits.clear();
+        self.confirm_mass_trash = false;
+            self.selected_hits.clear();
+            self.confirm_mass_trash = false;
             self.search_status = "Enter a search term.".into();
             return;
         }
@@ -108,6 +131,8 @@ impl AgyDeskApp {
         let (tx, rx) = mpsc::channel();
         let repaint_ctx = ctx.clone();
         self.hits.clear();
+        self.selected_hits.clear();
+        self.confirm_mass_trash = false;
         self.search_page = 0;
         self.search_scanned = 0;
         self.searching = true;
@@ -147,6 +172,10 @@ impl AgyDeskApp {
     }
 
     fn handle_hotkeys(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::Q)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if shortcut_pressed(ctx, &self.config.hotkey_focus_search) {
             self.tab = Tab::Search;
             self.focus_search_next = true;
@@ -275,6 +304,173 @@ impl AgyDeskApp {
         }
     }
 
+    fn target_hit_indices(&self) -> Vec<usize> {
+        if self.selected_hits.is_empty() {
+            (0..self.hits.len()).collect()
+        } else {
+            self.hits
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| self.selected_hits.contains(&h.path).then_some(i))
+                .collect()
+        }
+    }
+
+    fn mass_trash_hits(&mut self) {
+        let indices = self.target_hit_indices();
+        let mut trashed = 0usize;
+        let mut failed = 0usize;
+        let mut removed_paths = HashSet::new();
+        for idx in indices {
+            let path = self.hits[idx].path.clone();
+            if trash::delete(&path).is_ok() {
+                trashed += 1;
+                self.selected_hits.remove(&path);
+                removed_paths.insert(path);
+            } else {
+                failed += 1;
+            }
+        }
+        if !removed_paths.is_empty() {
+            self.hits.retain(|h| !removed_paths.contains(&h.path));
+        }
+        self.confirm_mass_trash = false;
+        self.status_toast = if failed == 0 {
+            format!("Moved {trashed} file(s) to Trash.")
+        } else {
+            format!("Moved {trashed} file(s) to Trash ({failed} failed).")
+        };
+    }
+
+    fn mass_rename_extension(&mut self) {
+        let ext = self.mass_ext.trim().trim_start_matches('.');
+        let indices = self.target_hit_indices();
+        let mut renamed = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+
+        for idx in indices {
+            let old_path = self.hits[idx].path.clone();
+            let new_path = old_path.with_extension(ext);
+            if new_path == old_path || new_path.exists() {
+                skipped += 1;
+                continue;
+            }
+            match std::fs::rename(&old_path, &new_path) {
+                Ok(_) => {
+                    if self.selected_hits.remove(&old_path) {
+                        self.selected_hits.insert(new_path.clone());
+                    }
+                    self.hits[idx].path = new_path;
+                    renamed += 1;
+                }
+                Err(_) => failed += 1,
+            }
+        }
+        self.status_toast = format!(
+            "Extension rename: {renamed} renamed, {skipped} skipped (unchanged/exists), {failed} failed."
+        );
+    }
+
+    fn mass_find_replace_names(&mut self) {
+        let find = self.mass_find.as_str();
+        if find.is_empty() {
+            self.status_toast = "Enter text to find in filenames.".into();
+            return;
+        }
+        let replace = self.mass_replace.as_str();
+        let indices = self.target_hit_indices();
+        let mut renamed = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+
+        for idx in indices {
+            let old_path = self.hits[idx].path.clone();
+            let Some(name) = old_path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+                skipped += 1;
+                continue;
+            };
+            let new_name = name.replace(find, replace);
+            if new_name == name || new_name.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let new_path = old_path.with_file_name(&new_name);
+            if new_path.exists() {
+                skipped += 1;
+                continue;
+            }
+            match std::fs::rename(&old_path, &new_path) {
+                Ok(_) => {
+                    if self.selected_hits.remove(&old_path) {
+                        self.selected_hits.insert(new_path.clone());
+                    }
+                    self.hits[idx].path = new_path;
+                    renamed += 1;
+                }
+                Err(_) => failed += 1,
+            }
+        }
+        self.status_toast = format!(
+            "Filename replace: {renamed} renamed, {skipped} skipped, {failed} failed."
+        );
+    }
+
+    fn mass_transfer_hits(&mut self, move_files: bool) {
+        let dest_dir = PathBuf::from(self.mass_dest_folder.trim());
+        if !dest_dir.is_dir() {
+            self.status_toast = "Destination folder does not exist.".into();
+            return;
+        }
+        let indices = self.target_hit_indices();
+        let mut done = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+
+        for idx in indices {
+            let old_path = self.hits[idx].path.clone();
+            let Some(fname) = old_path.file_name() else {
+                skipped += 1;
+                continue;
+            };
+            let new_path = dest_dir.join(fname);
+            if new_path == old_path || new_path.exists() {
+                skipped += 1;
+                continue;
+            }
+            let res = if move_files {
+                std::fs::rename(&old_path, &new_path)
+            } else {
+                std::fs::copy(&old_path, &new_path).map(|_| ())
+            };
+            match res {
+                Ok(_) => {
+                    if move_files {
+                        if self.selected_hits.remove(&old_path) {
+                            self.selected_hits.insert(new_path.clone());
+                        }
+                        self.hits[idx].path = new_path;
+                    }
+                    done += 1;
+                }
+                Err(_) => failed += 1,
+            }
+        }
+        let verb = if move_files { "Moved" } else { "Copied" };
+        self.status_toast = format!("{verb} {done} file(s), {skipped} skipped, {failed} failed.");
+    }
+
+    fn mass_copy_paths(&mut self, ctx: &egui::Context) {
+        let indices = self.target_hit_indices();
+        let paths: Vec<String> = indices
+            .iter()
+            .map(|&i| self.hits[i].path.display().to_string())
+            .collect();
+        let count = paths.len();
+        ctx.copy_text(paths.join("\n"));
+        self.status_toast = format!("Copied {count} path(s) to clipboard.");
+    }
+
     fn ui_search_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.label("Folder:");
@@ -356,7 +552,143 @@ impl AgyDeskApp {
         let start = self.search_page * PAGE_SIZE;
         let end = (start + PAGE_SIZE).min(self.hits.len());
 
+        if let Some(rx) = &self.mass_dest_rx {
+            if let Ok(dir) = rx.try_recv() {
+                self.mass_dest_folder = dir;
+                self.mass_dest_rx = None;
+            }
+        }
+
+        if !self.hits.is_empty() {
+            let target_count = if self.selected_hits.is_empty() {
+                self.hits.len()
+            } else {
+                self.selected_hits.len()
+            };
+            let scope_label = if self.selected_hits.is_empty() {
+                format!("All {target_count} hit(s)")
+            } else {
+                format!("{target_count} selected")
+            };
+
+            egui::CollapsingHeader::new(format!("Mass Actions ({scope_label})"))
+                .default_open(true)
+                .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Select Page").clicked() {
+                        for h in &self.hits[start..end] {
+                            self.selected_hits.insert(h.path.clone());
+                        }
+                        self.confirm_mass_trash = false;
+                    }
+                    if ui.small_button("Select All").clicked() {
+                        for h in &self.hits {
+                            self.selected_hits.insert(h.path.clone());
+                        }
+                        self.confirm_mass_trash = false;
+                    }
+                    if ui.small_button("Clear").clicked() {
+                        self.selected_hits.clear();
+                        self.confirm_mass_trash = false;
+                    }
+                    ui.separator();
+                    if ui.small_button("Copy Paths").clicked() {
+                        self.mass_copy_paths(ctx);
+                    }
+                    if self.confirm_mass_trash {
+                        if ui
+                            .small_button(
+                                egui::RichText::new(format!("Confirm Trash ({target_count})"))
+                                    .color(egui::Color32::from_rgb(0xe7, 0x4c, 0x3c))
+                                    .strong(),
+                            )
+                            .clicked()
+                        {
+                            self.mass_trash_hits();
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            self.confirm_mass_trash = false;
+                        }
+                    } else if ui
+                        .small_button(
+                            egui::RichText::new(format!("Trash ({target_count})"))
+                                .color(egui::Color32::from_rgb(0xe7, 0x4c, 0x3c)),
+                        )
+                        .clicked()
+                    {
+                        self.confirm_mass_trash = true;
+                    }
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("New Ext:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.mass_ext)
+                            .hint_text("e.g. txt")
+                            .desired_width(64.0),
+                    );
+                    if ui.small_button("Rename Ext").clicked() {
+                        self.mass_rename_extension();
+                    }
+                    ui.separator();
+                    ui.label("Find:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.mass_find)
+                            .hint_text("substring")
+                            .desired_width(90.0),
+                    );
+                    ui.label("Replace:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.mass_replace)
+                            .hint_text("replacement")
+                            .desired_width(90.0),
+                    );
+                    if ui.small_button("Rename").clicked() {
+                        self.mass_find_replace_names();
+                    }
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Dest:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.mass_dest_folder)
+                            .hint_text("Destination folder...")
+                            .desired_width(240.0),
+                    );
+                    if ui.small_button("Browse").clicked() && self.mass_dest_rx.is_none() {
+                        let initial = if self.mass_dest_folder.is_empty() {
+                            self.config.search_root.clone()
+                        } else {
+                            self.mass_dest_folder.clone()
+                        };
+                        let (tx, rx) = mpsc::channel();
+                        let repaint_ctx = ctx.clone();
+                        self.mass_dest_rx = Some(rx);
+                        std::thread::spawn(move || {
+                            if let Some(dir) = pick_folder(&initial) {
+                                let _ = tx.send(dir);
+                                repaint_ctx.request_repaint();
+                            }
+                        });
+                    }
+                    if ui.small_button("Move").clicked() {
+                        self.mass_transfer_hits(true);
+                    }
+                    if ui.small_button("Copy").clicked() {
+                        self.mass_transfer_hits(false);
+                    }
+                });
+            });
+            ui.separator();
+        }
+
         let mut trashed_idx: Option<usize> = None;
+        let total_pages = self.hits.len().div_ceil(PAGE_SIZE).max(1);
+        if self.search_page >= total_pages {
+            self.search_page = total_pages - 1;
+        }
+        let start = self.search_page * PAGE_SIZE;
+        let end = (start + PAGE_SIZE).min(self.hits.len());
         egui::ScrollArea::vertical().id_salt("search_scroll").show(ui, |ui| {
             for idx in start..end {
                 let hit = &self.hits[idx];
@@ -372,50 +704,75 @@ impl AgyDeskApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_default();
 
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
+                        let mut checked = self.selected_hits.contains(&hit.path);
+                        if ui.checkbox(&mut checked, "").changed() {
+                            if checked {
+                                self.selected_hits.insert(hit.path.clone());
+                            } else {
+                                self.selected_hits.remove(&hit.path);
+                            }
+                            self.confirm_mass_trash = false;
+                        }
                         let (badge, color) = match hit.match_kind {
                             MatchKind::Both => ("Name+Content", egui::Color32::from_rgb(0x3d, 0xae, 0xe9)),
                             MatchKind::Name => ("Name", egui::Color32::from_rgb(0x2e, 0xcc, 0x71)),
                             MatchKind::Content => ("Content", egui::Color32::from_rgb(0xf3, 0x9c, 0x12)),
                         };
                         pill_badge(ui, badge, color);
-                        ui.strong(fname);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "• {} • {}",
-                                format_modified(hit.modified),
-                                format_bytes(hit.size)
-                            ))
-                            .small()
-                            .weak(),
-                        );
-                        if ui.small_button("Open").clicked() {
-                            let _ = open::that(&hit.path);
-                        }
-                        if ui.small_button("Folder").clicked() {
-                            if let Some(p) = hit.path.parent() {
-                                let _ = open::that(p);
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button(
+                                    egui::RichText::new("Trash")
+                                        .color(egui::Color32::from_rgb(0xe7, 0x4c, 0x3c)),
+                                )
+                                .clicked()
+                            {
+                                trashed_idx = Some(idx);
                             }
-                        }
-                        if ui.small_button("Copy").clicked() {
-                            ui.ctx().copy_text(hit.path.display().to_string());
-                            self.status_toast = "Copied path to clipboard.".into();
-                        }
-                        if ui
-                            .small_button(egui::RichText::new("Trash").color(egui::Color32::from_rgb(0xe7, 0x4c, 0x3c)))
-                            .clicked()
-                        {
-                            trashed_idx = Some(idx);
-                        }
+                            if ui.small_button("Copy").clicked() {
+                                ui.ctx().copy_text(hit.path.display().to_string());
+                                self.status_toast = "Copied path to clipboard.".into();
+                            }
+                            if ui.small_button("Folder").clicked() {
+                                if let Some(p) = hit.path.parent() {
+                                    let _ = open::that(p);
+                                }
+                            }
+                            if ui.small_button("Open").clicked() {
+                                let _ = open::that(&hit.path);
+                            }
+
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "{fname}  • {} • {}",
+                                            format_modified(hit.modified),
+                                            format_bytes(hit.size)
+                                        ))
+                                        .strong(),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
                     });
-                    ui.label(egui::RichText::new(parent).small().weak());
-                    if let (Some(ln), Some(snippet)) = (hit.line_number, &hit.snippet) {
-                        ui.label(
-                            egui::RichText::new(format!("Line {ln}: {snippet}"))
-                                .monospace()
-                                .small(),
-                        );
-                    }
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(parent).small().weak()).truncate(),
+                    );
+                    let snippet_text = if let (Some(ln), Some(snippet)) = (hit.line_number, &hit.snippet) {
+                        format!("Line {ln}: {snippet}")
+                    } else {
+                        " ".to_string()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(snippet_text).monospace().small(),
+                        )
+                        .truncate(),
+                    );
                 });
                 ui.add_space(4.0);
             }
@@ -478,6 +835,42 @@ impl AgyDeskApp {
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
+                let rec_count: usize = self
+                    .dup_groups
+                    .iter()
+                    .map(|g| g.files.iter().filter(|f| !f.recommended_keep).count())
+                    .sum();
+                if rec_count > 0 {
+                    if self.confirm_dup_trash_all {
+                        if ui
+                            .small_button(
+                                egui::RichText::new(format!("Confirm Trash All ({rec_count})"))
+                                    .color(egui::Color32::from_rgb(0xe7, 0x4c, 0x3c))
+                                    .strong(),
+                            )
+                            .clicked()
+                        {
+                            for group in &self.dup_groups {
+                                for f in group.files.iter().filter(|f| !f.recommended_keep) {
+                                    to_trash.push(f.path.clone());
+                                }
+                            }
+                            self.confirm_dup_trash_all = false;
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            self.confirm_dup_trash_all = false;
+                        }
+                    } else if ui
+                        .small_button(
+                            egui::RichText::new(format!("Trash All Recommended ({rec_count})"))
+                                .color(egui::Color32::from_rgb(0xe7, 0x4c, 0x3c)),
+                        )
+                        .clicked()
+                    {
+                        self.confirm_dup_trash_all = true;
+                    }
+                    ui.separator();
+                }
                 ui.label("Bulk clean folder:");
                 egui::ComboBox::from_id_salt("bulk_folder_combo")
                     .width(340.0)
@@ -620,41 +1013,53 @@ impl AgyDeskApp {
                             .map(|p| p.display().to_string())
                             .unwrap_or_default();
 
-                        ui.horizontal_wrapped(|ui| {
+                        ui.horizontal(|ui| {
                             if file.recommended_keep {
                                 pill_badge(ui, "KEEP", egui::Color32::from_rgb(0x2e, 0xcc, 0x71));
                             } else {
                                 pill_badge(ui, "DELETE", egui::Color32::from_rgb(0xe7, 0x4c, 0x3c));
                             }
-                            ui.strong(fname);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "• {} • {}",
-                                    format_modified(file.modified),
-                                    file.suggestion_reason
-                                ))
-                                .small()
-                                .weak(),
-                            );
-                            if ui.small_button("Open").clicked() {
-                                let _ = open::that(&file.path);
-                            }
-                            if ui.small_button("Folder").clicked() {
-                                if let Some(p) = file.path.parent() {
-                                    let _ = open::that(p);
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .small_button(
+                                        egui::RichText::new("Trash")
+                                            .color(egui::Color32::from_rgb(0xe7, 0x4c, 0x3c)),
+                                    )
+                                    .clicked()
+                                {
+                                    to_trash.push(file.path.clone());
                                 }
-                            }
-                            if ui
-                                .small_button(
-                                    egui::RichText::new("Trash")
-                                        .color(egui::Color32::from_rgb(0xe7, 0x4c, 0x3c)),
-                                )
-                                .clicked()
-                            {
-                                to_trash.push(file.path.clone());
-                            }
+                                if ui.small_button("Folder").clicked() {
+                                    if let Some(p) = file.path.parent() {
+                                        let _ = open::that(p);
+                                    }
+                                }
+                                if ui.small_button("Open").clicked() {
+                                    let _ = open::that(&file.path);
+                                }
+
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "{fname}  • {} • {}",
+                                                format_modified(file.modified),
+                                                file.suggestion_reason
+                                            ))
+                                            .strong(),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
                         });
-                        ui.label(egui::RichText::new(format!("    {parent}")).small().weak());
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("    {parent}")).small().weak(),
+                            )
+                            .truncate(),
+                        );
                     }
                 });
                 ui.add_space(12.0);
@@ -784,6 +1189,18 @@ impl AgyDeskApp {
 impl eframe::App for AgyDeskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_hotkeys(ctx);
+        let scroll_zoom = ctx.input(|i| {
+            if i.modifiers.command || i.modifiers.ctrl {
+                i.raw_scroll_delta.y
+            } else {
+                0.0
+            }
+        });
+        if scroll_zoom.abs() > 0.0 {
+            let factor = if scroll_zoom > 0.0 { 1.1 } else { 1.0 / 1.1 };
+            let next = (ctx.zoom_factor() * factor).clamp(0.6, 2.5);
+            ctx.set_zoom_factor(next);
+        }
         self.poll_workers(ctx);
 
         egui::TopBottomPanel::top("top_nav").show(ctx, |ui| {
@@ -798,6 +1215,12 @@ impl eframe::App for AgyDeskApp {
                 }
                 if ui.selectable_label(self.tab == Tab::Settings, "Settings").clicked() {
                     self.tab = Tab::Settings;
+                }
+                if ui.selectable_label(self.tab == Tab::Manual, "Manual").clicked() {
+                    self.tab = Tab::Manual;
+                }
+                if ui.selectable_label(self.tab == Tab::About, "About").clicked() {
+                    self.tab = Tab::About;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let theme_label = if self.config.dark_mode { "Light" } else { "Dark" };
@@ -831,6 +1254,79 @@ impl eframe::App for AgyDeskApp {
             Tab::Search => self.ui_search_tab(ui, ctx),
             Tab::Duplicates => self.ui_duplicates_tab(ui, ctx),
             Tab::Settings => self.ui_settings_tab(ui, ctx),
+            Tab::Manual => self.ui_manual_tab(ui),
+            Tab::About => self.ui_about_tab(ui),
+        });
+    }
+}
+
+impl AgyDeskApp {
+    fn ui_manual_tab(&self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("AgyDesk User Manual");
+            ui.add_space(6.0);
+
+            card_frame(self.config.dark_mode).show(ui, |ui| {
+                ui.strong("1. Search");
+                ui.label("• Enter a query and press Enter or click Search.");
+                ui.label("• Mode: Name+Content searches filenames and file contents; Name Only or Content Only narrows the scan.");
+                ui.label("• Each hit card has aligned Open, Folder, Copy, and Trash buttons on the right.");
+            });
+            ui.add_space(6.0);
+
+            card_frame(self.config.dark_mode).show(ui, |ui| {
+                ui.strong("2. Mass Actions (Search Tab)");
+                ui.label("• Use checkboxes on hits to select specific files, or leave none checked to target all hits.");
+                ui.label("• Trash: Two-step confirmation moves targeted files to the system Trash.");
+                ui.label("• Rename Ext: Bulk-change file extensions (e.g. .chk -> txt), skipping collisions.");
+                ui.label("• Find & Replace: Substring rename across targeted filenames, skipping collisions.");
+                ui.label("• Move / Copy: Transfer targeted files to a chosen destination folder.");
+                ui.label("• Copy Paths: Copy all targeted paths (newline-separated) to the clipboard.");
+            });
+            ui.add_space(6.0);
+
+            card_frame(self.config.dark_mode).show(ui, |ui| {
+                ui.strong("3. Duplicates");
+                ui.label("• Scans for identical files using BLAKE3 hashing.");
+                ui.label("• Recommends the cleanest/newest copy as KEEP and marks others as DELETE.");
+                ui.label("• Use 'Keep Recommended & Trash Rest' or 'Trash Duplicate(s) in Folder' for cleanup.");
+            });
+            ui.add_space(6.0);
+
+            card_frame(self.config.dark_mode).show(ui, |ui| {
+                ui.strong("4. Shortcuts & Navigation");
+                ui.label(format!("• Focus Search: {}", self.config.hotkey_focus_search));
+                ui.label(format!("• Switch Tabs: {} (Search) | {} (Duplicates) | {} (Settings)",
+                    self.config.hotkey_tab_search,
+                    self.config.hotkey_tab_duplicates,
+                    self.config.hotkey_tab_settings
+                ));
+                ui.label("• Zoom: Ctrl + MouseWheel");
+                ui.label("• Quit: Ctrl + Q");
+            });
+        });
+    }
+
+    fn ui_about_tab(&self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading(format!("AgyDesk v{}", env!("CARGO_PKG_VERSION")));
+            ui.label(egui::RichText::new("Fast desktop file search & duplicate finder").weak());
+            ui.add_space(8.0);
+
+            card_frame(self.config.dark_mode).show(ui, |ui| {
+                ui.strong("Overview");
+                ui.label("AgyDesk is a lightweight, single-binary Rust desktop utility styled after KDE Breeze.");
+                ui.label("It combines fast filename/content search, bulk file operations, and BLAKE3 duplicate detection.");
+            });
+            ui.add_space(6.0);
+
+            card_frame(self.config.dark_mode).show(ui, |ui| {
+                ui.strong("Components & Credits");
+                ui.label("• UI Framework: eframe / egui");
+                ui.label("• Hashing: blake3");
+                ui.label("• Traversal & Trash: walkdir, trash, rfd, open");
+                ui.label("• Built with Antigravity");
+            });
         });
     }
 }

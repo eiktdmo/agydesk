@@ -25,6 +25,7 @@ Comment=Lightweight file name, content search, and duplicate file finder
 Exec=$BIN_DST
 Icon=agydesk
 Terminal=false
+StartupNotify=false
 Categories=Utility;System;FileTools;
 EOF
 
