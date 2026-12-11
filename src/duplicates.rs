@@ -364,6 +364,67 @@ fn hash_full(path: &Path) -> Option<String> {
     Some(hasher.finalize().to_hex().to_string())
 }
 
+/// Returns `true` if `candidate` is equal to or inside any of `reference_roots`,
+/// ensuring protected reference/master folders are never auto-deleted.
+pub fn is_protected_reference_path(candidate: &Path, reference_roots: &[PathBuf]) -> bool {
+    if reference_roots.is_empty() {
+        return false;
+    }
+    let cand = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    reference_roots.iter().any(|root| {
+        let r = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        cand == r || cand.starts_with(&r)
+    })
+}
+
+/// In-memory and JSON-serializable cache mapping `(path, len, mtime_secs)` to `hash_hex`.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct HashCache {
+    entries: HashMap<String, String>,
+}
+
+impl HashCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn make_key(path: &Path, len: u64, mtime_secs: u64) -> String {
+        format!("{}\0{}\0{}", path.display(), len, mtime_secs)
+    }
+
+    pub fn get(&self, path: &Path, len: u64, mtime_secs: u64) -> Option<&str> {
+        let key = Self::make_key(path, len, mtime_secs);
+        self.entries.get(&key).map(|s| s.as_str())
+    }
+
+    pub fn get_or_insert<F>(
+        &mut self,
+        path: &Path,
+        len: u64,
+        mtime_secs: u64,
+        compute: F,
+    ) -> Option<String>
+    where
+        F: FnOnce() -> Option<String>,
+    {
+        let key = Self::make_key(path, len, mtime_secs);
+        if let Some(existing) = self.entries.get(&key) {
+            return Some(existing.clone());
+        }
+        let computed = compute()?;
+        self.entries.insert(key, computed.clone());
+        Some(computed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +453,74 @@ mod tests {
         assert!(groups[0].files[0].path.ends_with("report.txt"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn protected_reference_path_matches_root_and_descendants_only() {
+        let roots = vec![PathBuf::from("/archive/master")];
+        assert!(is_protected_reference_path(
+            Path::new("/archive/master"),
+            &roots
+        ));
+        assert!(is_protected_reference_path(
+            Path::new("/archive/master/sub/photo.jpg"),
+            &roots
+        ));
+        assert!(!is_protected_reference_path(
+            Path::new("/archive/master_copy/photo.jpg"),
+            &roots
+        ));
+        assert!(!is_protected_reference_path(
+            Path::new("/archive/other/photo.jpg"),
+            &roots
+        ));
+        assert!(!is_protected_reference_path(
+            Path::new("/archive/master/photo.jpg"),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn hash_cache_get_or_insert_and_json_roundtrip() {
+        let mut cache = HashCache::new();
+        assert!(cache.is_empty());
+
+        let path = Path::new("/tmp/sample.bin");
+        let mut calls = 0usize;
+        let h1 = cache
+            .get_or_insert(path, 128, 1700000000, || {
+                calls += 1;
+                Some("deadbeef".to_string())
+            })
+            .unwrap();
+        assert_eq!(h1, "deadbeef");
+        assert_eq!(calls, 1);
+        assert_eq!(cache.len(), 1);
+
+        // Second lookup with same (path, len, mtime) hits cache without calling compute.
+        let h2 = cache
+            .get_or_insert(path, 128, 1700000000, || {
+                calls += 1;
+                Some("should_not_run".to_string())
+            })
+            .unwrap();
+        assert_eq!(h2, "deadbeef");
+        assert_eq!(calls, 1);
+
+        // Different mtime misses cache.
+        let h3 = cache
+            .get_or_insert(path, 128, 1700000001, || {
+                calls += 1;
+                Some("cafebabe".to_string())
+            })
+            .unwrap();
+        assert_eq!(h3, "cafebabe");
+        assert_eq!(calls, 2);
+
+        // JSON round-trip preserves cached entries.
+        let json = serde_json::to_string(&cache).unwrap();
+        let restored: HashCache = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.get(path, 128, 1700000000), Some("deadbeef"));
+        assert_eq!(restored.get(path, 128, 1700000001), Some("cafebabe"));
     }
 }
