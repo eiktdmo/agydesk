@@ -72,7 +72,8 @@ pub fn find_duplicates_streaming(
         .hidden(!opts.include_hidden)
         .git_ignore(opts.respect_gitignore)
         .git_global(opts.respect_gitignore)
-        .git_exclude(opts.respect_gitignore);
+        .git_exclude(opts.respect_gitignore)
+        .max_depth(Some(64));
 
     let excludes = opts.exclude_dirs.clone();
     builder.filter_entry(move |entry| {

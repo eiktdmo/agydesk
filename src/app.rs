@@ -1375,11 +1375,14 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     };
 
     let rounding = egui::CornerRadius::same(6);
+    visuals.window_corner_radius = egui::CornerRadius::same(10);
     visuals.widgets.noninteractive.corner_radius = rounding;
     visuals.widgets.inactive.corner_radius = rounding;
     visuals.widgets.hovered.corner_radius = rounding;
     visuals.widgets.active.corner_radius = rounding;
 
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.visuals = visuals;
     ctx.set_style(style);
 }
