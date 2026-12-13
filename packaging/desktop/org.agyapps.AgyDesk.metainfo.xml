@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.agyapps.AgyDesk</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>AgyDesk</name>
+  <developer id="org.agyapps">
+    <name>AgyApps</name>
+  </developer>
+  <summary>Fast desktop file search, disk bloat treemap, and duplicate finder</summary>
+  <description>
+    <p>
+      AgyDesk pairs a high-speed Rust indexing and hashing engine with a native KDE Breeze Qt6 desktop interface
+      (and an optional lightweight Rust egui fallback).
+    </p>
+    <ul>
+      <li>Persistent incremental file index with sub-20 ms as-you-type search.</li>
+      <li>Persistent BLAKE3 hash cache for rapid duplicate file detection and smart auto-select rules.</li>
+      <li>Interactive visual disk bloat treemap plus empty folder, zero-byte, and broken symlink cleanup.</li>
+      <li>Collapsible instant preview pane with keyboard-first navigation.</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">org.agyapps.AgyDesk.desktop</launchable>
+  <url type="homepage">https://github.com/agyapps/agydesk</url>
+  <provides>
+    <binary>agydesk</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-12">
+      <description>
+        <p>Initial cross-OS release featuring persistent incremental file indexing, BLAKE3 duplicate cache, visual disk bloat treemap, smart junk scans, and instant preview pane.</p>
+      </description>
+    </release>
+  </releases>
+</component>

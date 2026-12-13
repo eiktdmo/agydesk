@@ -188,7 +188,6 @@ pub fn run_search_streaming(
     });
 }
 
-#[cfg(test)]
 pub fn run_search(opts: &SearchOptions) -> Vec<SearchHit> {
     let (tx, rx) = std::sync::mpsc::channel();
     run_search_streaming(opts, Arc::new(AtomicBool::new(false)), tx);

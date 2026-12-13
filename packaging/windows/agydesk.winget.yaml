@@ -1,0 +1,28 @@
+PackageIdentifier: AgyApps.AgyDesk
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: AgyApps
+PublisherUrl: https://github.com/agyapps/agydesk
+PackageName: AgyDesk
+PackageUrl: https://github.com/agyapps/agydesk
+License: MIT
+ShortDescription: Fast desktop file search, persistent index, disk bloat treemap, and duplicate finder
+Description: >-
+  AgyDesk pairs a persistent incremental Rust file index and BLAKE3 duplicate cache
+  with a native KDE Breeze Qt6 frontend powered by a bundled standalone uv Python runtime
+  and an optional lightweight Rust egui fallback.
+Tags:
+  - file-search
+  - duplicate-finder
+  - disk-usage
+  - blake3
+  - desktop-utility
+Installers:
+  - Architecture: x64
+    InstallerType: inno
+    InstallerUrl: https://github.com/agyapps/agydesk/releases/download/v0.1.0/AgyDesk-0.1.0-windows-x64-setup.exe
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    Scope: user
+    UpgradeBehavior: install
+ManifestType: singleton
+ManifestVersion: 1.6.0

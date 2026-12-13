@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=AgyDesk
+GenericName=Desktop File Search & Duplicate Finder
+Comment=Fast KDE-styled desktop file search, persistent index, disk bloat treemap, and duplicate finder
+Exec=agydesk %f
+Icon=org.agyapps.AgyDesk
+Terminal=false
+Categories=Utility;Qt;
+Keywords=search;files;duplicates;blake3;disk;treemap;bloat;
+StartupNotify=false
+StartupWMClass=agydesk
