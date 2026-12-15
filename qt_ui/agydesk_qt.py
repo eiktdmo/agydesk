@@ -1268,8 +1268,10 @@ class AgyDeskWindow(QMainWindow):
             if isinstance(it.data(0, Qt.ItemDataRole.UserRole), str) and it.data(0, Qt.ItemDataRole.UserRole)
         ]
         if not items_paths:
+            self.statusBar().showMessage("Select one or more search results first.", 3000)
             return
-        paths = [p for _, p in items_paths]
+        missing = {p for _, p in items_paths if not Path(p).exists()}
+        paths = [p for _, p in items_paths if p not in missing]
         self.statusBar().showMessage(f"Moving {len(paths)} search result(s) to Trash...", 0)
         thread = TrashBatchThread(paths, self._batch_trash_paths)
         if not hasattr(self, "_trash_threads"):
@@ -1279,15 +1281,22 @@ class AgyDeskWindow(QMainWindow):
         def _on_done(trashed_set: set[str]) -> None:
             if thread in self._trash_threads:
                 self._trash_threads.remove(thread)
+            to_remove = trashed_set | missing
+            self.search_tree.setUpdatesEnabled(False)
             try:
                 for it, p in items_paths:
-                    if p in trashed_set:
+                    if p in to_remove:
                         idx = self.search_tree.indexOfTopLevelItem(it)
                         if idx >= 0:
                             self.search_tree.takeTopLevelItem(idx)
             except RuntimeError:
                 pass
-            self.statusBar().showMessage(f"Moved {len(trashed_set)} search result(s) to Trash.", 3500)
+            finally:
+                self.search_tree.setUpdatesEnabled(True)
+            msg = f"Moved {len(trashed_set)} search result(s) to Trash."
+            if missing:
+                msg += f" ({len(missing)} already missing—rebuild index to refresh.)"
+            self.statusBar().showMessage(msg, 4500)
 
         thread.finished_trash.connect(_on_done)
         thread.finished.connect(thread.deleteLater)
@@ -1440,15 +1449,28 @@ class AgyDeskWindow(QMainWindow):
         trashed_set: set[str] = set()
         if not paths:
             return trashed_set
+        fallback: list[str] = []
+        for p in paths:
+            try:
+                res = QtCore.QFile.moveToTrash(str(p))
+                ok = res[0] if isinstance(res, tuple) else bool(res)
+                if ok:
+                    trashed_set.add(p)
+                    continue
+            except Exception:
+                pass
+            fallback.append(p)
+        if not fallback:
+            return trashed_set
         if shutil.which("gio"):
-            for k in range(0, len(paths), 100):
-                chunk = paths[k : k + 100]
+            for k in range(0, len(fallback), 100):
+                chunk = fallback[k : k + 100]
                 try:
                     res = subprocess.run(
                         ["gio", "trash", *chunk],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
-                        timeout=8,
+                        timeout=30,
                     )
                     if res.returncode == 0:
                         trashed_set.update(chunk)
@@ -1459,7 +1481,7 @@ class AgyDeskWindow(QMainWindow):
                     if move_to_trash(p):
                         trashed_set.add(p)
         else:
-            for p in paths:
+            for p in fallback:
                 if move_to_trash(p):
                     trashed_set.add(p)
         return trashed_set

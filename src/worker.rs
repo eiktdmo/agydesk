@@ -162,7 +162,7 @@ fn handle_method(state: &mut WorkerState, method: &str, params: &Value) -> Resul
         "index_search" => {
             let root = PathBuf::from(params.get("root").and_then(|v| v.as_str()).unwrap_or("."));
             let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(500) as usize;
+            let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(5000) as usize;
             let include_hidden = params.get("include_hidden").and_then(|v| v.as_bool()).unwrap_or(false);
             let respect_gitignore = params.get("respect_gitignore").and_then(|v| v.as_bool()).unwrap_or(true);
             let cache_override = params.get("cache_path").and_then(|v| v.as_str()).map(PathBuf::from);
