@@ -2,7 +2,7 @@
 #define MyAppName "AgyDesk"
 #define MyAppVersion "0.1.0"
 #define MyAppPublisher "AgyApps"
-#define MyAppURL "https://github.com/agyapps/agydesk"
+#define MyAppURL "https://github.com/eiktdmo/agydesk"
 #define MyAppExeName "agydesk.exe"
 #define MyAppLauncher "agydesk.cmd"
 

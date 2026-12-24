@@ -1,6 +1,10 @@
 use crate::config::default_bad_extensions;
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,26 +47,37 @@ pub fn scan_bloat_with_extensions(
     top_n: usize,
     bad_patterns: &[String],
 ) -> BloatReport {
-    let mut files: Vec<(PathBuf, u64)> = Vec::new();
+    let mut top_heap: BinaryHeap<Reverse<(u64, PathBuf)>> = BinaryHeap::new();
     let mut empty_dirs: Vec<PathBuf> = Vec::new();
     let mut broken_symlinks: Vec<PathBuf> = Vec::new();
     let mut zero_byte_files: Vec<PathBuf> = Vec::new();
     let mut bad_extensions: Vec<PathBuf> = Vec::new();
+    #[cfg(unix)]
+    let root_dev = fs::metadata(root).ok().map(|m| m.dev());
+    #[cfg(not(unix))]
+    let root_dev: Option<u64> = None;
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
 
     let tree = build_dir_tree(
         root,
         root,
         0,
+        root_dev,
+        top_n,
         bad_patterns,
-        &mut files,
+        &mut top_heap,
+        &mut seen_inodes,
         &mut empty_dirs,
         &mut broken_symlinks,
         &mut zero_byte_files,
         &mut bad_extensions,
     );
 
+    let mut files: Vec<(PathBuf, u64)> = top_heap
+        .into_iter()
+        .map(|Reverse((sz, p))| (p, sz))
+        .collect();
     files.sort_by(|a, b| b.1.cmp(&a.1));
-    files.truncate(top_n);
     empty_dirs.sort();
     broken_symlinks.sort();
     zero_byte_files.sort();
@@ -78,13 +93,26 @@ pub fn scan_bloat_with_extensions(
     }
 }
 
+fn is_protected_zero_byte_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(
+        name,
+        "__init__.py" | ".gitkeep" | ".keep" | ".placeholder" | ".nomedia"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_dir_tree(
     dir: &Path,
     root: &Path,
     depth: usize,
+    root_dev: Option<u64>,
+    top_n: usize,
     bad_patterns: &[String],
-    files: &mut Vec<(PathBuf, u64)>,
+    top_heap: &mut BinaryHeap<Reverse<(u64, PathBuf)>>,
+    seen_inodes: &mut HashSet<(u64, u64)>,
     empty_dirs: &mut Vec<PathBuf>,
     broken_symlinks: &mut Vec<PathBuf>,
     zero_byte_files: &mut Vec<PathBuf>,
@@ -95,6 +123,33 @@ fn build_dir_tree(
         .map(|n| n.to_string_lossy().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| dir.display().to_string());
+
+    #[cfg(unix)]
+    if dir != root {
+        let s = dir.to_string_lossy();
+        if s == "/proc" || s == "/sys" || s == "/dev" || s == "/run" {
+            return DirNode {
+                name,
+                path: dir.to_path_buf(),
+                size: 0,
+                is_dir: true,
+                children: Vec::new(),
+            };
+        }
+        if let Some(rdev) = root_dev {
+            if let Ok(m) = fs::symlink_metadata(dir) {
+                if m.dev() != rdev {
+                    return DirNode {
+                        name,
+                        path: dir.to_path_buf(),
+                        size: 0,
+                        is_dir: true,
+                        children: Vec::new(),
+                    };
+                }
+            }
+        }
+    }
 
     let Ok(rd) = fs::read_dir(dir) else {
         return DirNode {
@@ -117,22 +172,39 @@ fn build_dir_tree(
             continue;
         };
         if ft.is_symlink() {
-            if !path.exists() {
-                broken_symlinks.push(path);
+            if let Err(e) = fs::metadata(&path) {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    broken_symlinks.push(path);
+                }
             }
             continue;
         }
         if ft.is_file() {
-            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            total_size = total_size.saturating_add(sz);
-            files.push((path.clone(), sz));
-            if sz == 0 {
+            let meta = entry.metadata().ok();
+            let sz = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            #[cfg(unix)]
+            let is_new_inode = meta
+                .as_ref()
+                .map(|m| seen_inodes.insert((m.dev(), m.ino())))
+                .unwrap_or(true);
+            #[cfg(not(unix))]
+            let is_new_inode = true;
+            if is_new_inode {
+                total_size = total_size.saturating_add(sz);
+            }
+            if top_n > 0 && is_new_inode {
+                top_heap.push(Reverse((sz, path.clone())));
+                if top_heap.len() > top_n {
+                    top_heap.pop();
+                }
+            }
+            if sz == 0 && !is_protected_zero_byte_file(&path) {
                 zero_byte_files.push(path.clone());
             }
             if matches_bad_pattern(&path, bad_patterns) {
                 bad_extensions.push(path.clone());
             }
-            if sz > 0 {
+            if sz > 0 && is_new_inode {
                 let fname = path
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -150,8 +222,11 @@ fn build_dir_tree(
                 &path,
                 root,
                 depth + 1,
+                root_dev,
+                top_n,
                 bad_patterns,
-                files,
+                top_heap,
+                seen_inodes,
                 empty_dirs,
                 broken_symlinks,
                 zero_byte_files,
@@ -173,7 +248,7 @@ fn build_dir_tree(
         if rest_size > 0 {
             children.push(DirNode {
                 name: "(other smaller items)".into(),
-                path: dir.to_path_buf(),
+                path: PathBuf::new(),
                 size: rest_size,
                 is_dir: false,
                 children: Vec::new(),
@@ -236,5 +311,25 @@ mod tests {
         assert!(rep.tree.children.iter().any(|c| c.name == "sub" && c.size == 509));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod bloat_regression_tests {
+    use super::*;
+
+    #[test]
+    fn test_bloat_protects_init_py_and_gitkeep() {
+        let tmp = std::env::temp_dir().join(format!("agydesk_bloat_prot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("__init__.py"), b"").unwrap();
+        std::fs::write(tmp.join(".gitkeep"), b"").unwrap();
+        std::fs::write(tmp.join("empty.txt"), b"").unwrap();
+        let rep = scan_bloat(&tmp, 10);
+        assert!(!rep.zero_byte_files.iter().any(|p| p.ends_with("__init__.py")));
+        assert!(!rep.zero_byte_files.iter().any(|p| p.ends_with(".gitkeep")));
+        assert!(rep.zero_byte_files.iter().any(|p| p.ends_with("empty.txt")));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

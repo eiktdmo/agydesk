@@ -449,8 +449,17 @@ fn rank_and_suggest(mut raw: Vec<(PathBuf, Option<SystemTime>)>) -> Vec<Duplicat
         .collect()
 }
 
+fn is_old_token(lower_norm: &str, name: &str) -> bool {
+    lower_norm.contains("/old/")
+        || lower_norm.contains("_old")
+        || lower_norm.contains("-old")
+        || lower_norm.contains(".old")
+        || name.starts_with("old_")
+        || name.starts_with("old-")
+}
+
 fn keep_score(path: &Path) -> i32 {
-    let lower = path.to_string_lossy().to_lowercase();
+    let lower = path.to_string_lossy().to_lowercase().replace('\\', "/");
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
@@ -463,7 +472,7 @@ fn keep_score(path: &Path) -> i32 {
     if lower.contains("/tmp/") || lower.contains("/temp/") || lower.contains("/trash/") {
         score -= 50;
     }
-    if lower.contains("backup") || lower.contains("old") || lower.contains("archive") {
+    if lower.contains("backup") || is_old_token(&lower, &name) || lower.contains("archive") {
         score -= 20;
     }
     if name.contains("copy") || name.contains("(1)") || name.contains("(2)") || name.contains("_copy") {
@@ -473,7 +482,7 @@ fn keep_score(path: &Path) -> i32 {
 }
 
 fn delete_reason(path: &Path) -> String {
-    let lower = path.to_string_lossy().to_lowercase();
+    let lower = path.to_string_lossy().to_lowercase().replace('\\', "/");
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
@@ -483,7 +492,7 @@ fn delete_reason(path: &Path) -> String {
         "Duplicate in Downloads".into()
     } else if name.contains("copy") || name.contains("(1)") || name.contains("(2)") {
         "Looks like a renamed copy".into()
-    } else if lower.contains("backup") || lower.contains("old") {
+    } else if lower.contains("backup") || is_old_token(&lower, &name) {
         "Backup / older copy".into()
     } else {
         "Older or deeper duplicate".into()
@@ -501,18 +510,29 @@ pub fn find_duplicates(opts: &DuplicateScanOptions) -> Vec<DuplicateGroup> {
     Vec::new()
 }
 
+fn read_exact_or_eof(f: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match f.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
 fn hash_head_tail(path: &Path, size: u64) -> Option<[u8; 32]> {
     let mut f = File::open(path).ok()?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 4096];
-    let n = f.read(&mut buf).ok()?;
+    let n = read_exact_or_eof(&mut f, &mut buf).ok()?;
     hasher.update(&buf[..n]);
-    if size > 8192 {
-        if f.seek(SeekFrom::End(-4096)).is_ok() {
-            if let Ok(n2) = f.read(&mut buf) {
-                hasher.update(&buf[..n2]);
-            }
-        }
+    if size > 4096 {
+        f.seek(SeekFrom::Start(size.saturating_sub(4096))).ok()?;
+        let n2 = read_exact_or_eof(&mut f, &mut buf).ok()?;
+        hasher.update(&buf[..n2]);
     }
     Some(*hasher.finalize().as_bytes())
 }
@@ -878,6 +898,45 @@ pub fn replace_with_hardlink(original: &std::path::Path, duplicate: &std::path::
     if original == duplicate {
         return Ok(());
     }
+    let meta_orig = std::fs::symlink_metadata(original)?;
+    if meta_orig.file_type().is_symlink() || !meta_orig.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to hardlink from symlink or non-file source",
+        ));
+    }
+    let meta_dup = std::fs::symlink_metadata(duplicate)?;
+    if meta_dup.file_type().is_symlink() || !meta_dup.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to replace symlink or non-file with hardlink",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta_orig.dev() == meta_dup.dev() && meta_orig.ino() == meta_dup.ino() {
+            return Ok(());
+        }
+    }
+    if meta_orig.len() != meta_dup.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Refusing to hardlink: file sizes differ",
+        ));
+    }
+    let hash_orig = hash_full(original).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::Other, "Failed to hash original file")
+    })?;
+    let hash_dup = hash_full(duplicate).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::Other, "Failed to hash duplicate file")
+    })?;
+    if hash_orig != hash_dup {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Refusing to hardlink: file contents differ",
+        ));
+    }
     let parent = duplicate.parent().unwrap_or_else(|| std::path::Path::new("."));
     let tmp = parent.join(format!(
         ".agydesk_hl_{}_{}",
@@ -932,12 +991,50 @@ pub fn export_cleanup_script(groups: &[Vec<std::path::PathBuf>], out_path: &std:
         if grp.len() < 2 {
             continue;
         }
-        lines.push(format!("# KEEP: {}", grp[0].display()));
+        let keep_esc = grp[0].to_string_lossy().replace('\'', "'\\''");
+        let keep_comment = grp[0].display().to_string().replace(['\r', '\n'], " ");
+        lines.push(format!("# KEEP: {}", keep_comment));
         for dup in &grp[1..] {
             let escaped = dup.to_string_lossy().replace('\'', "'\\''");
-            lines.push(format!("rm -v -- '{}'", escaped));
+            lines.push(format!("cmp -s -- '{}' '{}' && rm -v -- '{}'", keep_esc, escaped, escaped));
         }
         lines.push(String::new());
     }
-    std::fs::write(out_path, lines.join("\n"))
+    std::fs::write(out_path, lines.join("\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod dup_regression_tests {
+    use super::*;
+
+    #[test]
+    fn test_keep_score_does_not_penalize_folder_word() {
+        assert_eq!(keep_score(Path::new("/home/user/folder/report.pdf")), 100);
+        assert!(keep_score(Path::new("/home/user/old/report.pdf")) < 100);
+    }
+
+    #[test]
+    fn test_replace_with_hardlink_idempotent_no_orphan() {
+        let tmp = std::env::temp_dir().join(format!("agydesk_hl_idem_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let a = tmp.join("a.txt");
+        let b = tmp.join("b.txt");
+        std::fs::write(&a, b"same").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        replace_with_hardlink(&a, &b).unwrap();
+        let orphans: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".agydesk_hl_"))
+            .collect();
+        assert!(orphans.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

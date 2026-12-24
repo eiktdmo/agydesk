@@ -204,12 +204,26 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    let mut initial_dir: Option<std::path::PathBuf> = None;
+    let mut args_iter = std::env::args().skip(1);
+    while let Some(arg) = args_iter.next() {
+        if arg == "--tab" || arg == "--query" {
+            let _ = args_iter.next();
+            continue;
+        }
+        if arg.starts_with("--tab=") || arg.starts_with("--query=") || arg.starts_with('-') {
+            continue;
+        }
+        if initial_dir.is_none() && std::path::Path::new(&arg).is_dir() {
+            initial_dir = Some(std::path::PathBuf::from(arg));
+        }
+    }
     eframe::run_native(
         "AgyDesk",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             kde_theme::install_system_fonts(&cc.egui_ctx);
-            Ok(Box::new(AgyDeskApp::new(cc)))
+            Ok(Box::new(AgyDeskApp::new(cc, initial_dir)))
         }),
     )
 }

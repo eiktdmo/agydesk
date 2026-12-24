@@ -81,4 +81,13 @@ mod tests {
         assert_eq!(hamming_distance(0b1010, 0b1010), 0);
         assert_eq!(hamming_distance(0b1010, 0b1001), 2);
     }
+
+    #[test]
+    fn test_compute_dhash_supports_jpeg() {
+        let tmp = std::env::temp_dir().join(format!("agydesk_dhash_{}.jpg", std::process::id()));
+        let img = image::RgbImage::new(16, 16);
+        img.save(&tmp).unwrap();
+        assert!(compute_dhash(&tmp).is_some());
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

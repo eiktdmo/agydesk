@@ -23,6 +23,7 @@ mkdir -p "$HOME/.local/bin" \
          "$HOME/.local/share/icons/hicolor/256x256/apps" \
          "$HOME/.local/share/applications"
 
+rm -f "$BIN_DST"
 cat > "$BIN_DST" <<EOF
 #!/usr/bin/env bash
 export AGYDESK_BIN="$BIN_SRC"

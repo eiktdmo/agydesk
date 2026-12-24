@@ -2,9 +2,9 @@ PackageIdentifier: AgyApps.AgyDesk
 PackageVersion: 0.1.0
 PackageLocale: en-US
 Publisher: AgyApps
-PublisherUrl: https://github.com/agyapps/agydesk
+PublisherUrl: https://github.com/eiktdmo/agydesk
 PackageName: AgyDesk
-PackageUrl: https://github.com/agyapps/agydesk
+PackageUrl: https://github.com/eiktdmo/agydesk
 License: MIT
 ShortDescription: Fast desktop file search, persistent index, disk bloat treemap, and duplicate finder
 Description: >-
@@ -20,7 +20,7 @@ Tags:
 Installers:
   - Architecture: x64
     InstallerType: inno
-    InstallerUrl: https://github.com/agyapps/agydesk/releases/download/v0.1.0/AgyDesk-0.1.0-windows-x64-setup.exe
+    InstallerUrl: https://github.com/eiktdmo/agydesk/releases/download/v0.1.0/AgyDesk-0.1.0-windows-x64-setup.exe
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
     Scope: user
     UpgradeBehavior: install

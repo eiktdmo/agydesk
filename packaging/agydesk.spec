@@ -3,7 +3,7 @@ Version:        0.1.0
 Release:        1%{?dist}
 Summary:        Fast KDE-styled desktop file search, disk bloat treemap, and duplicate finder
 License:        MIT
-URL:            https://github.com/agyapps/agydesk
+URL:            https://github.com/eiktdmo/agydesk
 
 Requires:       mesa-libGL, libxkbcommon, libwayland-client
 Recommends:     python3, python3-pyqt6

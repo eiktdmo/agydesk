@@ -21,7 +21,7 @@
     </ul>
   </description>
   <launchable type="desktop-id">org.agyapps.AgyDesk.desktop</launchable>
-  <url type="homepage">https://github.com/agyapps/agydesk</url>
+  <url type="homepage">https://github.com/eiktdmo/agydesk</url>
   <provides>
     <binary>agydesk</binary>
   </provides>

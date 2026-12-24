@@ -103,8 +103,11 @@ pub struct AgyDeskApp {
 }
 
 impl AgyDeskApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_dir: Option<std::path::PathBuf>) -> Self {
         let mut config = AppConfig::load();
+        if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+            config.search_root = dir.display().to_string();
+        }
         let mode = config.resolved_theme_mode();
         config.set_theme_mode(mode);
         apply_breeze_style(&cc.egui_ctx, mode);
@@ -503,38 +506,41 @@ impl AgyDeskApp {
                 }
                 apply_smart_rules(&mut self.dup_groups, self.dup_rule, &self.protected_roots);
                 self.protect_folder_rx = None;
+            } else if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+                self.protect_folder_rx = None;
             }
         }
         if let Some(rx) = &self.export_script_rx {
-            if let Ok(out_path) = rx.try_recv() {
-                let payload: Vec<Vec<PathBuf>> = self
-                    .dup_groups
-                    .iter()
-                    .map(|g| {
-                        let mut ordered: Vec<PathBuf> = g
-                            .files
-                            .iter()
-                            .filter(|f| f.recommended_keep)
-                            .map(|f| f.path.clone())
-                            .collect();
-                        ordered.extend(
-                            g.files
-                                .iter()
-                                .filter(|f| !f.recommended_keep)
-                                .map(|f| f.path.clone()),
-                        );
-                        ordered
-                    })
-                    .collect();
-                match export_cleanup_script(&payload, &out_path) {
-                    Ok(_) => {
-                        self.status_toast = format!("Exported cleanup script: {}", out_path.display());
+            match rx.try_recv() {
+                Ok(out_path) => {
+                    let payload: Vec<Vec<PathBuf>> = self
+                        .dup_groups
+                        .iter()
+                        .filter_map(|g| {
+                            let keep = g.files.iter().find(|f| f.recommended_keep).or_else(|| g.files.first())?;
+                            let mut ordered = vec![keep.path.clone()];
+                            for f in &g.files {
+                                if !f.recommended_keep && f.path != keep.path {
+                                    ordered.push(f.path.clone());
+                                }
+                            }
+                            Some(ordered)
+                        })
+                        .collect();
+                    match export_cleanup_script(&payload, &out_path) {
+                        Ok(_) => {
+                            self.status_toast = format!("Exported cleanup script: {}", out_path.display());
+                        }
+                        Err(e) => {
+                            self.status_toast = format!("Export failed: {e}");
+                        }
                     }
-                    Err(e) => {
-                        self.status_toast = format!("Export failed: {e}");
-                    }
+                    self.export_script_rx = None;
                 }
-                self.export_script_rx = None;
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.export_script_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if self.searching
@@ -1335,10 +1341,13 @@ impl AgyDeskApp {
                                 f.path.starts_with(target)
                                     && !is_protected_reference_path(&f.path, &self.protected_roots)
                             })
+                            .filter(|f| !f.recommended_keep)
                             .map(|f| &f.path)
                             .collect();
                         let max_removable = group.files.len().saturating_sub(1);
-                        matching.truncate(max_removable);
+                        if matching.len() > max_removable {
+                            matching.drain(0..(matching.len() - max_removable));
+                        }
                         for p in matching {
                             to_trash.push(p.clone());
                         }
@@ -1892,7 +1901,7 @@ impl AgyDeskApp {
                 ui.painter().rect_stroke(
                     *trect,
                     egui::CornerRadius::same(2),
-                    egui::Stroke::new(1.0, egui::Color32::from_gray(28)),
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_gray(28)),
                     egui::StrokeKind::Inside,
                 );
                 if trect.width() > 54.0 && trect.height() > 22.0 {
@@ -2199,7 +2208,7 @@ fn card_frame(dark: bool) -> egui::Frame {
     };
     egui::Frame::new()
         .fill(fill)
-        .stroke(egui::Stroke::new(1.0, stroke))
+        .stroke(egui::Stroke::new(1.0_f32, stroke))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(10))
 }

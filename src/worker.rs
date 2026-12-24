@@ -10,8 +10,8 @@ use crate::similar_images;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, UNIX_EPOCH};
 
 pub fn bloat_report_to_json(rep: &BloatReport) -> Value {
@@ -29,6 +29,7 @@ struct WorkerState {
     index: Option<Arc<RwLock<FileIndex>>>,
     watcher: Option<IndexWatcher>,
     index_root: Option<PathBuf>,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 impl WorkerState {
@@ -37,6 +38,7 @@ impl WorkerState {
             index: None,
             watcher: None,
             index_root: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -95,10 +97,16 @@ impl WorkerState {
     }
 }
 
+fn write_json(out: &Arc<Mutex<io::BufWriter<io::Stdout>>>, val: &Value) {
+    if let Ok(mut w) = out.lock() {
+        let _ = writeln!(w, "{val}");
+        let _ = w.flush();
+    }
+}
+
 pub fn run_worker_stdio() -> i32 {
     let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
+    let out = Arc::new(Mutex::new(io::BufWriter::new(io::stdout())));
     let mut state = WorkerState::new();
 
     for line in stdin.lock().lines() {
@@ -110,8 +118,7 @@ pub fn run_worker_stdio() -> i32 {
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
-                let _ = writeln!(out, "{}", json!({"id": Value::Null, "ok": false, "error": format!("Invalid JSON: {e}")}));
-                let _ = out.flush();
+                write_json(&out, &json!({"id": Value::Null, "ok": false, "error": format!("Invalid JSON: {e}")}));
                 continue;
             }
         };
@@ -119,21 +126,46 @@ pub fn run_worker_stdio() -> i32 {
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
+        if method == "cancel" {
+            state.cancel_flag.store(true, Ordering::Relaxed);
+            write_json(&out, &json!({"id": id, "ok": true, "result": {"cancelled": true}}));
+            continue;
+        }
         if method == "shutdown" {
+            state.cancel_flag.store(true, Ordering::Relaxed);
             if let Some(mut w) = state.watcher.take() {
                 w.stop();
             }
-            let _ = writeln!(out, "{}", json!({"id": id, "ok": true, "result": {"shutdown": true}}));
-            let _ = out.flush();
+            write_json(&out, &json!({"id": id, "ok": true, "result": {"shutdown": true}}));
             break;
+        }
+
+        if method == "duplicates" {
+            state.cancel_flag.store(false, Ordering::Relaxed);
+            let out_bg = Arc::clone(&out);
+            let cancel_bg = Arc::clone(&state.cancel_flag);
+            let method_owned = method.to_string();
+            std::thread::spawn(move || {
+                let mut tmp_state = WorkerState {
+                    index: None,
+                    watcher: None,
+                    index_root: None,
+                    cancel_flag: cancel_bg,
+                };
+                let resp = match handle_method(&mut tmp_state, &method_owned, &params) {
+                    Ok(result) => json!({"id": id, "ok": true, "result": result}),
+                    Err(err) => json!({"id": id, "ok": false, "error": err}),
+                };
+                write_json(&out_bg, &resp);
+            });
+            continue;
         }
 
         let resp = match handle_method(&mut state, method, &params) {
             Ok(result) => json!({"id": id, "ok": true, "result": result}),
             Err(err) => json!({"id": id, "ok": false, "error": err}),
         };
-        let _ = writeln!(out, "{resp}");
-        let _ = out.flush();
+        write_json(&out, &resp);
     }
 
     if let Some(mut w) = state.watcher.take() {
@@ -214,6 +246,12 @@ fn handle_method(state: &mut WorkerState, method: &str, params: &Value) -> Resul
             let include_hidden = params.get("include_hidden").and_then(|v| v.as_bool()).unwrap_or(false);
             let respect_gitignore = params.get("respect_gitignore").and_then(|v| v.as_bool()).unwrap_or(true);
             let max_results = params.get("max_results").and_then(|v| v.as_u64()).unwrap_or(500) as usize;
+            let exclude_dirs: Vec<String> = params
+                .get("excluded_dirs")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| vec![".git".into(), "node_modules".into(), "target".into()]);
 
             let hits = search::run_search(&SearchOptions {
                 root,
@@ -224,7 +262,7 @@ fn handle_method(state: &mut WorkerState, method: &str, params: &Value) -> Resul
                 include_hidden,
                 max_content_bytes: 2 * 1024 * 1024,
                 max_results,
-                exclude_dirs: vec![".git".into(), "node_modules".into(), "target".into()],
+                exclude_dirs,
             });
             let out: Vec<Value> = hits
                 .into_iter()
@@ -260,17 +298,25 @@ fn handle_method(state: &mut WorkerState, method: &str, params: &Value) -> Resul
                 })
                 .unwrap_or_default();
 
+            let exclude_dirs: Vec<String> = params
+                .get("excluded_dirs")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| vec![".git".into(), "node_modules".into(), "target".into()]);
+
             let opts = DuplicateScanOptions {
                 root,
                 include_hidden,
                 respect_gitignore,
-                exclude_dirs: vec![".git".into(), "node_modules".into(), "target".into()],
+                exclude_dirs,
                 require_same_name: same_name,
             };
 
             let mut cache = HashCache::load_from_disk();
             let (tx, rx) = std::sync::mpsc::channel();
-            let stats = find_duplicates_with_cache(&opts, &mut cache, Arc::new(AtomicBool::new(false)), tx);
+            state.cancel_flag.store(false, Ordering::Relaxed);
+            let stats = find_duplicates_with_cache(&opts, &mut cache, Arc::clone(&state.cancel_flag), tx);
             let _ = cache.save_to_disk();
 
             let mut groups = Vec::new();
