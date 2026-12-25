@@ -1,7 +1,12 @@
+#[cfg(feature = "egui-ui")]
 use crate::kde_theme::ThemeMode;
+#[cfg(feature = "egui-ui")]
 use directories::ProjectDirs;
+#[cfg(feature = "egui-ui")]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "egui-ui")]
 use std::fs;
+#[cfg(feature = "egui-ui")]
 use std::path::PathBuf;
 
 pub fn default_bad_extensions() -> Vec<String> {
@@ -16,22 +21,27 @@ pub fn default_bad_extensions() -> Vec<String> {
     ]
 }
 
+#[cfg(feature = "egui-ui")]
 fn default_theme_mode() -> String {
     "system".into()
 }
 
+#[cfg(feature = "egui-ui")]
 fn default_hotkey_toggle_preview() -> String {
     "Space".into()
 }
 
+#[cfg(feature = "egui-ui")]
 fn default_hotkey_open_selected() -> String {
     "Enter".into()
 }
 
+#[cfg(feature = "egui-ui")]
 fn default_hotkey_trash_selected() -> String {
     "Delete".into()
 }
 
+#[cfg(feature = "egui-ui")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub search_root: String,
@@ -57,6 +67,7 @@ pub struct AppConfig {
     pub hotkey_trash_selected: String,
 }
 
+#[cfg(feature = "egui-ui")]
 impl Default for AppConfig {
     fn default() -> Self {
         let home = directories::UserDirs::new()
@@ -93,6 +104,7 @@ impl Default for AppConfig {
     }
 }
 
+#[cfg(feature = "egui-ui")]
 impl AppConfig {
     pub fn resolved_theme_mode(&self) -> ThemeMode {
         let m = ThemeMode::from_str(&self.theme_mode);

@@ -30,6 +30,7 @@ struct WorkerState {
     watcher: Option<IndexWatcher>,
     index_root: Option<PathBuf>,
     cancel_flag: Arc<AtomicBool>,
+    refresh_cancel: Arc<AtomicBool>,
 }
 
 impl WorkerState {
@@ -39,6 +40,7 @@ impl WorkerState {
             watcher: None,
             index_root: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            refresh_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -60,16 +62,20 @@ impl WorkerState {
             }
         }
 
+        self.refresh_cancel.store(true, Ordering::Relaxed);
+        self.refresh_cancel = Arc::new(AtomicBool::new(false));
+
         if let Some(mut w) = self.watcher.take() {
             w.stop();
         }
 
-        let cache_file = cache_override.or_else(FileIndex::cache_path);
+        let cache_file = cache_override.or_else(|| FileIndex::cache_path_for_root(root));
         let (idx, from_cache) = if !force_rebuild {
-            if let Some(loaded) = cache_file
+            let loaded = cache_file
                 .as_ref()
                 .and_then(|cp| FileIndex::load_from_path(cp, root))
-            {
+                .or_else(|| FileIndex::load_from_cache(root));
+            if let Some(loaded) = loaded {
                 (loaded, true)
             } else {
                 let built = FileIndex::build(root, respect_gitignore, include_hidden);
@@ -88,10 +94,45 @@ impl WorkerState {
 
         let count = idx.len();
         let shared = Arc::new(RwLock::new(idx));
-        let watcher = IndexWatcher::start(Arc::clone(&shared), include_hidden, cache_file);
+        let watcher = IndexWatcher::start(Arc::clone(&shared), include_hidden, cache_file.clone());
         self.index = Some(Arc::clone(&shared));
         self.watcher = Some(watcher);
         self.index_root = Some(root.to_path_buf());
+
+        if from_cache {
+            let shared_bg = Arc::clone(&shared);
+            let root_bg = root.to_path_buf();
+            let cache_bg = cache_file;
+            let cancel_bg = Arc::clone(&self.refresh_cancel);
+            std::thread::spawn(move || {
+                if let Some(rebuilt) = FileIndex::build_cancellable(
+                    &root_bg,
+                    respect_gitignore,
+                    include_hidden,
+                    &cancel_bg,
+                ) {
+                    if !cancel_bg.load(Ordering::Relaxed) {
+                        let changed = if let Ok(mut guard) = shared_bg.write() {
+                            if guard.entries != rebuilt.entries {
+                                *guard = rebuilt;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if changed {
+                            if let Some(ref cp) = cache_bg {
+                                if let Ok(guard) = shared_bg.read() {
+                                    let _ = guard.save_to_path(cp);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         (shared, from_cache, count, t0.elapsed().as_millis())
     }
@@ -133,6 +174,7 @@ pub fn run_worker_stdio() -> i32 {
         }
         if method == "shutdown" {
             state.cancel_flag.store(true, Ordering::Relaxed);
+            state.refresh_cancel.store(true, Ordering::Relaxed);
             if let Some(mut w) = state.watcher.take() {
                 w.stop();
             }
@@ -151,6 +193,7 @@ pub fn run_worker_stdio() -> i32 {
                     watcher: None,
                     index_root: None,
                     cancel_flag: cancel_bg,
+                    refresh_cancel: Arc::new(AtomicBool::new(false)),
                 };
                 let resp = match handle_method(&mut tmp_state, &method_owned, &params) {
                     Ok(result) => json!({"id": id, "ok": true, "result": result}),
@@ -168,6 +211,7 @@ pub fn run_worker_stdio() -> i32 {
         write_json(&out, &resp);
     }
 
+    state.refresh_cancel.store(true, Ordering::Relaxed);
     if let Some(mut w) = state.watcher.take() {
         w.stop();
     }

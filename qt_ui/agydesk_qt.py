@@ -1294,7 +1294,12 @@ class AgyDeskWindow(QMainWindow):
                 "force_rebuild": force_rebuild,
             },
             lambda res: self.statusBar().showMessage(
-                f"Index ready: {res.get('count', 0)} entries ({'cached' if res.get('from_cache') else 'built'} in {res.get('elapsed_ms', 0)} ms)"
+                f"Index ready: {res.get('count', 0)} entries "
+                + (
+                    f"(cached in {res.get('elapsed_ms', 0)} ms; refreshing in background)"
+                    if res.get("from_cache")
+                    else f"(built in {res.get('elapsed_ms', 0)} ms)"
+                )
             ),
         )
 
@@ -2060,6 +2065,7 @@ class AgyDeskWindow(QMainWindow):
                     self.query_edit.setText(query)
                 if tab_name == "search":
                     self.query_edit.setFocus()
+                    self.query_edit.selectAll()
                 if self.isMinimized():
                     self.showNormal()
                 self.raise_()
@@ -2151,8 +2157,41 @@ def parse_cli_args(argv: list[str] | None = None):
     parser.add_argument("root_dir", nargs="?", default=None)
     parser.add_argument("--tab", default="", choices=["", "search", "duplicates", "bloat", "similar"])
     parser.add_argument("--query", default="")
+    parser.add_argument("--new-window", action="store_true")
+    parser.add_argument("--launcher", action="store_true")
     args, _unknown = parser.parse_known_args(argv)
     return args
+
+
+def _try_reuse_running_instance(args) -> bool:
+    """Send IPC request to an already-running AgyDesk window for <50 ms open."""
+    try:
+        from PyQt6.QtNetwork import QLocalSocket
+
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        base = "agydesk_companion_ipc"
+        server_name = f"{base}_{uid}" if uid is not None else base
+        payload = {
+            "action": "search",
+            "root": args.root_dir or "",
+            "tab": args.tab or "search",
+            "query": args.query or "",
+        }
+        data = (json.dumps(payload) + "\n").encode("utf-8")
+        sock = QLocalSocket()
+        sock.connectToServer(server_name)
+        if not sock.waitForConnected(150):
+            sock.abort()
+            return False
+        sock.write(data)
+        sock.flush()
+        sock.waitForBytesWritten(150)
+        sock.disconnectFromServer()
+        sock.waitForDisconnected(80)
+        sock.deleteLater()
+        return True
+    except Exception:
+        return False
 
 
 def main() -> int:
@@ -2160,6 +2199,8 @@ def main() -> int:
 
     configure_platform_env()
     args = parse_cli_args(sys.argv[1:])
+    if not args.new_window and _try_reuse_running_instance(args):
+        return 0
     app = QApplication(sys.argv)
     app.setApplicationName("agydesk")
     app.setDesktopFileName("agydesk")

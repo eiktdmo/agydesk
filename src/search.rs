@@ -21,6 +21,7 @@ pub enum MatchKind {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct SearchHit {
     pub path: PathBuf,
     pub size: u64,
@@ -31,6 +32,7 @@ pub struct SearchHit {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum SearchEvent {
     Hit(SearchHit),
     Progress { scanned: usize },

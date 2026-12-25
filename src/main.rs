@@ -1,17 +1,23 @@
+#[cfg(feature = "egui-ui")]
 mod app;
 mod bloat;
+#[cfg(feature = "egui-ui")]
 mod breeze_icons;
 mod config;
 mod duplicates;
 mod index;
+#[cfg(feature = "egui-ui")]
 mod kde_theme;
 mod search;
 mod similar_images;
 mod worker;
 
+#[cfg(feature = "egui-ui")]
 use app::AgyDeskApp;
+#[cfg(feature = "egui-ui")]
 use eframe::egui;
 
+#[cfg(feature = "egui-ui")]
 fn load_icon() -> Option<egui::IconData> {
     let bytes = include_bytes!("../assets/icon-64.png");
     let img = image::load_from_memory(bytes).ok()?.into_rgba8();
@@ -183,6 +189,18 @@ fn run_cli_if_requested() -> Option<i32> {
     }
 }
 
+#[cfg(not(feature = "egui-ui"))]
+fn main() {
+    if let Some(code) = run_cli_if_requested() {
+        std::process::exit(code);
+    }
+    eprintln!(
+        "agydesk worker binary built without legacy egui UI. Launch the native Qt6 UI via ~/.local/bin/agydesk (or rebuild with --features egui-ui)."
+    );
+    std::process::exit(1);
+}
+
+#[cfg(feature = "egui-ui")]
 fn main() -> eframe::Result<()> {
     if let Some(code) = run_cli_if_requested() {
         std::process::exit(code);

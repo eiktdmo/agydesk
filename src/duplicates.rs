@@ -72,6 +72,7 @@ pub struct DupScanStats {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum DupEvent {
     Progress(String),
     Done {

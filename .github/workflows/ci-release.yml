@@ -43,6 +43,7 @@ jobs:
           cargo check --all-targets
           cargo test
           cargo build --release
+          cargo check --features egui-ui
 
       - name: Run Qt6 UI Smoke Tests (Offscreen)
         env:
@@ -52,8 +53,12 @@ jobs:
           uv pip install --python .venv-ci/bin/python PyQt6 || uv pip install --python .venv-ci/Scripts/python.exe PyQt6
           if [ "${{ runner.os }}" = "Windows" ]; then
             .venv-ci/Scripts/python.exe qt_ui/test_agydesk_qt.py
+            .venv-ci/Scripts/python.exe qt_ui/test_agydesk_fixes.py
+            .venv-ci/Scripts/python.exe qt_ui/test_windows_installers.py
           else
             .venv-ci/bin/python qt_ui/test_agydesk_qt.py
+            .venv-ci/bin/python qt_ui/test_agydesk_fixes.py
+            .venv-ci/bin/python qt_ui/test_windows_installers.py
           fi
         shell: bash
 

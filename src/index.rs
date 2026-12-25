@@ -96,11 +96,31 @@ impl FileIndex {
         Some(dirs.cache_dir().join("file_index.bin"))
     }
 
+    pub fn cache_path_for_root(root: &Path) -> Option<PathBuf> {
+        let dirs = directories::ProjectDirs::from("", "", "agydesk")?;
+        let norm = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let hash = blake3::hash(norm.to_string_lossy().as_bytes());
+        let hex = hash.to_hex();
+        let short = &hex[..16];
+        Some(dirs.cache_dir().join(format!("file_index_{short}.bin")))
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     pub fn build(root: &Path, respect_gitignore: bool, include_hidden: bool) -> Self {
+        let never = AtomicBool::new(false);
+        Self::build_cancellable(root, respect_gitignore, include_hidden, &never)
+            .expect("non-cancelled build always returns Some")
+    }
+
+    pub fn build_cancellable(
+        root: &Path,
+        respect_gitignore: bool,
+        include_hidden: bool,
+        cancel: &AtomicBool,
+    ) -> Option<Self> {
         let mut entries = Vec::new();
         let walker = WalkBuilder::new(root)
             .hidden(!include_hidden)
@@ -108,7 +128,10 @@ impl FileIndex {
             .git_global(respect_gitignore)
             .git_exclude(respect_gitignore)
             .build();
-        for entry in walker.flatten() {
+        for (seen, entry) in walker.flatten().enumerate() {
+            if seen % 256 == 0 && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let path = entry.path();
             if path == root {
                 continue;
@@ -140,11 +163,14 @@ impl FileIndex {
                 is_dir,
             });
         }
-        Self::new(root.to_path_buf(), entries)
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(Self::new(root.to_path_buf(), entries))
     }
 
     pub fn save_to_cache(&self) -> std::io::Result<()> {
-        let Some(cache) = Self::cache_path() else {
+        let Some(cache) = Self::cache_path_for_root(&self.root) else {
             return Ok(());
         };
         self.save_to_path(&cache)
@@ -176,8 +202,13 @@ impl FileIndex {
     }
 
     pub fn load_from_cache(expected_root: &Path) -> Option<Self> {
-        let cache = Self::cache_path()?;
-        Self::load_from_path(&cache, expected_root)
+        if let Some(per_root) = Self::cache_path_for_root(expected_root) {
+            if let Some(idx) = Self::load_from_path(&per_root, expected_root) {
+                return Some(idx);
+            }
+        }
+        let legacy = Self::cache_path()?;
+        Self::load_from_path(&legacy, expected_root)
     }
 
     pub fn load_from_path(cache: &Path, expected_root: &Path) -> Option<Self> {
@@ -616,5 +647,27 @@ mod index_regression_tests {
         idx.remove_path(&tmp.join("sub"));
         assert_eq!(idx.search_entries("ext:py", 10).len(), 0);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_per_root_cache_paths_are_distinct() {
+        let p1 = FileIndex::cache_path_for_root(Path::new("/tmp/agy_root_alpha")).unwrap();
+        let p2 = FileIndex::cache_path_for_root(Path::new("/tmp/agy_root_beta")).unwrap();
+        assert_ne!(p1, p2);
+        let name1 = p1.file_name().unwrap().to_string_lossy();
+        let name2 = p2.file_name().unwrap().to_string_lossy();
+        assert!(name1.starts_with("file_index_") && name1.ends_with(".bin"));
+        assert!(name2.starts_with("file_index_") && name2.ends_with(".bin"));
+    }
+
+    #[test]
+    fn test_build_cancellable_stops_when_cancelled() {
+        let tmp = std::env::temp_dir().join(format!("agydesk_idx_cancel_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("a.txt"), b"x").unwrap();
+        let cancel = AtomicBool::new(true);
+        assert!(FileIndex::build_cancellable(&tmp, false, false, &cancel).is_none());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

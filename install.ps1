@@ -1,6 +1,7 @@
 param(
     [switch]$Uninstall,
-    [switch]$SkipUv
+    [switch]$SkipUv,
+    [switch]$WithEgui
 )
 $ErrorActionPreference = "Stop"
 
@@ -29,12 +30,22 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 }
 
 Set-Location $AppDir
-cargo build --release
+$HasPythonRuntime = (-not $SkipUv) -and (
+    (Get-Command uv -ErrorAction SilentlyContinue) -or
+    (Get-Command py -ErrorAction SilentlyContinue) -or
+    (Get-Command python -ErrorAction SilentlyContinue)
+)
+if ($WithEgui -or (-not $HasPythonRuntime)) {
+    cargo build --release --features egui-ui
+} else {
+    cargo build --release
+}
 
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallRoot "bin"), (Join-Path $InstallRoot "qt_ui"), (Join-Path $InstallRoot "assets"), $BinDir | Out-Null
 Copy-Item -Force (Join-Path $AppDir "target\release\agydesk.exe") $RustExeDst
-Copy-Item -Force (Join-Path $AppDir "qt_ui\agydesk_qt.py") (Join-Path $InstallRoot "qt_ui\agydesk_qt.py")
-Copy-Item -Force (Join-Path $AppDir "qt_ui\native_style.py") (Join-Path $InstallRoot "qt_ui\native_style.py")
+Get-ChildItem (Join-Path $AppDir "qt_ui\*.py") | Where-Object { $_.Name -notlike "test_*" } | ForEach-Object {
+    Copy-Item -Force $_.FullName (Join-Path $InstallRoot "qt_ui\$($_.Name)")
+}
 Copy-Item -Force (Join-Path $AppDir "assets\icon-256.png") (Join-Path $InstallRoot "assets\icon-256.png")
 if (Test-Path (Join-Path $AppDir "assets\icon-64.png")) {
     Copy-Item -Force (Join-Path $AppDir "assets\icon-64.png") (Join-Path $InstallRoot "assets\icon-64.png")
@@ -122,7 +133,7 @@ foreach ($LnkPath in @($StartMenu, $DesktopShortcut)) {
         $Shortcut = $Wsh.CreateShortcut($LnkPath)
         $Shortcut.TargetPath = $CmdLauncher
         $Shortcut.WorkingDirectory = $InstallRoot
-        $Shortcut.Description = "AgyDesk Remote Desktop & Fast Sync"
+        $Shortcut.Description = "AgyDesk Instant Search, Duplicates & Bloat Cleaner"
         $Shortcut.WindowStyle = 7
         $Shortcut.Save()
     }

@@ -4,25 +4,29 @@ version = "0.1.0"
 edition = "2021"
 description = "Lightweight, fast Linux desktop search (name + content) and duplicate file finder"
 
+[features]
+default = []
+egui-ui = ["dep:eframe", "dep:rfd", "dep:trash", "dep:open"]
+
 [dependencies]
-eframe = "0.31"
+eframe = { version = "0.31", optional = true }
 ignore = "0.4"
 rayon = "1.10"
 blake3 = "1.5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 directories = "5.0"
-trash = "5.2"
-open = "5.3"
+trash = { version = "5.2", optional = true }
+open = { version = "5.3", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 notify = "6"
 walkdir = "2.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+rfd = { version = "0.15", optional = true, default-features = false, features = ["xdg-portal", "async-std"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-rfd = "0.15"
+rfd = { version = "0.15", optional = true }
 
 [profile.release]
 opt-level = "z"

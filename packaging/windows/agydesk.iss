@@ -36,8 +36,7 @@ Name: "addtopath"; Description: "Add AgyDesk to user PATH"; GroupDescription: "S
 
 [Files]
 Source: "..\..\target\release\{#MyAppExeName}"; DestDir: "{app}\bin"; Flags: ignoreversion
-Source: "..\..\qt_ui\agydesk_qt.py"; DestDir: "{app}\qt_ui"; Flags: ignoreversion
-Source: "..\..\qt_ui\native_style.py"; DestDir: "{app}\qt_ui"; Flags: ignoreversion
+Source: "..\..\qt_ui\*.py"; Excludes: "test_*.py"; DestDir: "{app}\qt_ui"; Flags: ignoreversion
 Source: "..\..\assets\icon-256.png"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\..\assets\icon-64.png"; DestDir: "{app}\assets"; Flags: ignoreversion
 ; Optional bundled uv standalone Python + PyQt6 runtime staged in dist\win-python-env by CI
@@ -45,7 +44,6 @@ Source: "..\..\dist\win-python-env\*"; DestDir: "{app}\python-env"; Flags: ignor
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppLauncher}"; WorkingDir: "{app}"; Flags: runminimized
-Name: "{group}\{#MyAppName} (egui Fallback)"; Filename: "{app}\bin\{#MyAppExeName}"; WorkingDir: "{app}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppLauncher}"; Tasks: desktopicon; Flags: runminimized
 
