@@ -63,7 +63,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path.home() / ".config" / "agydesk" / "qt_settings.json"
 ICON_PATH = ROOT_DIR / "assets" / "icon-256.png"
 
-DEFAULT_BAD_EXTENSIONS = [".tmp", ".bak", ".part", ".crdownload", "~", ".dmp", ".chk"]
+DEFAULT_BAD_EXTENSIONS = [".tmp", "~", ".dmp", ".chk", ".swp", ".swo"]
 
 DEFAULT_SETTINGS = {
     "theme": "system",
@@ -153,6 +153,27 @@ def apply_native_palette(app: QApplication, mode: str) -> None:
     apply_native_style(app, mode=mode)
 
 
+def _clean_companion_env() -> dict[str, str]:
+    """Strip Qt/venv/AppImage env vars before spawning companion AgyApps."""
+    env = dict(os.environ)
+    for k in (
+        "QT_PLUGIN_PATH",
+        "QT_QPA_PLATFORM_PLUGIN_PATH",
+        "QML2_IMPORT_PATH",
+        "QML_IMPORT_PATH",
+        "QT_DEBUG_PLUGINS",
+        "VIRTUAL_ENV",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "LD_LIBRARY_PATH",
+        "APPIMAGE",
+        "APPDIR",
+        "AGYDESK_BIN",
+    ):
+        env.pop(k, None)
+    return env
+
+
 def move_to_trash(path: str) -> bool:
     for cmd in (["gio", "trash", path], ["kioclient", "move", path, "trash:/"], ["trash-put", path]):
         if shutil.which(cmd[0]):
@@ -166,13 +187,7 @@ def move_to_trash(path: str) -> bool:
             return True
     except Exception:
         pass
-    p = Path(path)
-    if p.is_symlink():
-        try:
-            p.unlink()
-            return True
-        except Exception:
-            return False
+    # Never silently unlink/permanently delete symlinks when Trash fails
     return False
 
 
@@ -1530,9 +1545,16 @@ class AgyDeskWindow(QMainWindow):
                 "include_hidden": self.chk_hidden.isChecked(),
                 "rule": self._dup_rule_key(),
                 "protected_roots": list(self._protected_folders),
-                "excluded_dirs": self.settings.get(
-                    "excluded_dirs", ["target", ".venv", "node_modules", ".git", ".cache", "__pycache__"]
-                ),
+                "excluded_dirs": [
+                    d.strip()
+                    for d in (
+                        self.settings.get("excluded_dirs", "").split(",")
+                        if isinstance(self.settings.get("excluded_dirs"), str)
+                        else (self.settings.get("excluded_dirs") or [])
+                    )
+                    if d.strip()
+                ]
+                or [".git", "node_modules", "target", ".venv", ".cache", "__pycache__"],
             },
             self._populate_duplicates,
         )
@@ -1936,6 +1958,22 @@ class AgyDeskWindow(QMainWindow):
                         checked.append((cat, child, path))
         if not checked:
             return
+        total_bytes = 0
+        for _, _, p in checked:
+            try:
+                if os.path.isfile(p) and not os.path.islink(p):
+                    total_bytes += os.path.getsize(p)
+            except OSError:
+                pass
+        reply = QMessageBox.question(
+            self,
+            "Confirm Move to Trash",
+            f"Move {len(checked)} selected junk item(s) ({format_size(total_bytes)}) to Trash?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
         paths = [p for _, _, p in checked]
         self.statusBar().showMessage(f"Moving {len(paths)} junk item(s) to Trash...", 0)
         thread = TrashBatchThread(paths, self._batch_trash_paths)
@@ -2103,7 +2141,7 @@ class AgyDeskWindow(QMainWindow):
             if not self._send_companion_ipc("agyfiles_companion_ipc", {"action": "reveal", "path": path}):
                 target_dir = path if os.path.isdir(path) else os.path.dirname(path)
                 if shutil.which("agyfiles"):
-                    subprocess.Popen(["agyfiles", target_dir], start_new_session=True)
+                    subprocess.Popen(["agyfiles", target_dir], env=_clean_companion_env(), start_new_session=True)
         elif chosen == act_agemacs:
             payload: dict[str, Any] = {"action": "open", "files": [path]}
             if isinstance(line_num, int) and line_num > 0:
@@ -2114,11 +2152,11 @@ class AgyDeskWindow(QMainWindow):
                     if isinstance(line_num, int) and line_num > 0:
                         cmd.extend(["--line", str(line_num)])
                     cmd.append(path)
-                    subprocess.Popen(cmd, start_new_session=True)
+                    subprocess.Popen(cmd, env=_clean_companion_env(), start_new_session=True)
         elif act_agymolden is not None and chosen == act_agymolden:
             if not self._send_companion_ipc("agymolden_companion_ipc", {"action": "open", "file": path}):
                 if shutil.which("agymolden"):
-                    subprocess.Popen(["agymolden", path], start_new_session=True)
+                    subprocess.Popen(["agymolden", path], env=_clean_companion_env(), start_new_session=True)
         elif chosen == act_preview:
             self._preview_if_visible(path)
         elif chosen == act_copy:
@@ -2145,6 +2183,8 @@ class AgyDeskWindow(QMainWindow):
         for tree in (self.search_tree, self.dup_tree, self.bloat_tree, self.sim_tree):
             tree.removeEventFilter(self)
         for th in list(self._active_threads):
+            th.wait(2000)
+        for th in list(getattr(self, "_trash_threads", [])):
             th.wait(2000)
         self.persistent_worker.shutdown()
         super().closeEvent(event)

@@ -467,13 +467,17 @@ impl IndexWatcher {
                         let mut changed = false;
                         if let Ok(mut guard) = index.write() {
                             for p in ev.paths {
-                                if !include_hidden
-                                    && p.file_name()
-                                        .and_then(|n| n.to_str())
-                                        .map(|n| n.starts_with('.'))
-                                        .unwrap_or(false)
-                                {
-                                    continue;
+                                if !include_hidden {
+                                    let rel = p.strip_prefix(&root).unwrap_or(&p);
+                                    let has_hidden = rel.components().any(|c| {
+                                        c.as_os_str()
+                                            .to_str()
+                                            .map(|n| n.starts_with('.') && n != "." && n != "..")
+                                            .unwrap_or(false)
+                                    });
+                                    if has_hidden {
+                                        continue;
+                                    }
                                 }
                                 if is_remove || !p.exists() {
                                     guard.remove_path(&p);

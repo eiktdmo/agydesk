@@ -99,8 +99,51 @@ fn is_protected_zero_byte_file(path: &Path) -> bool {
     };
     matches!(
         name,
-        "__init__.py" | ".gitkeep" | ".keep" | ".placeholder" | ".nomedia"
+        "__init__.py"
+            | ".gitkeep"
+            | ".keep"
+            | ".placeholder"
+            | ".nomedia"
+            | "py.typed"
+            | ".stfolder"
+            | "CACHEDIR.TAG"
+            | ".lock"
+            | "lock"
+            | ".nobackup"
+            | ".env"
     )
+}
+
+fn is_protected_junk_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(
+        name,
+        ".git"
+            | ".hg"
+            | ".svn"
+            | ".venv"
+            | "venv"
+            | ".config"
+            | ".local"
+            | ".mozilla"
+            | ".cache"
+            | "node_modules"
+            | "target"
+            | "__pycache__"
+    )
+}
+
+fn is_runtime_lock_symlink(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == "lock"
+        || name.starts_with(".#")
+        || name == "SingletonLock"
+        || name == "SingletonCookie"
+        || name == "SingletonSocket"
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -165,6 +208,7 @@ fn build_dir_tree(
     let mut children: Vec<DirNode> = Vec::new();
     let mut entry_count: usize = 0;
 
+    let skip_junk_here = dir != root && is_protected_junk_dir(dir);
     for entry in rd.flatten() {
         entry_count += 1;
         let path = entry.path();
@@ -172,9 +216,11 @@ fn build_dir_tree(
             continue;
         };
         if ft.is_symlink() {
-            if let Err(e) = fs::metadata(&path) {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    broken_symlinks.push(path);
+            if !skip_junk_here && !is_runtime_lock_symlink(&path) {
+                if let Err(e) = fs::metadata(&path) {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        broken_symlinks.push(path);
+                    }
                 }
             }
             continue;
@@ -198,10 +244,10 @@ fn build_dir_tree(
                     top_heap.pop();
                 }
             }
-            if sz == 0 && !is_protected_zero_byte_file(&path) {
+            if !skip_junk_here && sz == 0 && !is_protected_zero_byte_file(&path) {
                 zero_byte_files.push(path.clone());
             }
-            if matches_bad_pattern(&path, bad_patterns) {
+            if !skip_junk_here && matches_bad_pattern(&path, bad_patterns) {
                 bad_extensions.push(path.clone());
             }
             if sz > 0 && is_new_inode {
@@ -237,7 +283,7 @@ fn build_dir_tree(
         }
     }
 
-    if entry_count == 0 && dir != root {
+    if !skip_junk_here && entry_count == 0 && dir != root {
         empty_dirs.push(dir.to_path_buf());
     }
 
